@@ -45,8 +45,12 @@ class Session:
         if isinstance(statement, Select):
             self.selected = statement
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: self.rows))
-        self.hits += 1
-        return SimpleNamespace(scalar_one=lambda: self.hits)
+        if params is None:  # the SET LOCAL that keeps this commit off the disk
+            return None
+        if "INSERT" in str(statement):
+            self.hits += 1
+            return SimpleNamespace(scalar_one=lambda: self.hits)
+        return SimpleNamespace(scalar_one_or_none=lambda: None)  # the previous window
 
     async def commit(self) -> None: ...
 

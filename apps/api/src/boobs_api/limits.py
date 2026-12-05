@@ -19,11 +19,11 @@ on the request's own session -- a single round trip, a single-row primary key
 lookup, and no second pooled connection. Every thousandth check also deletes
 expired rows.
 
-ponytail: fixed windows, not sliding. A caller at a window boundary can get up
-to 2x the limit across two adjacent windows. That is the price of counting one
-row instead of storing a timestamp per hit; the upgrade path is to weight the
-previous window's count by how far into the current one we are, which needs
-the same single row.
+The windows are fixed, not sliding, but weighted: a hit also reads the
+previous window's row and counts a fraction of it -- how much of that window
+still overlaps the current moment -- so a caller cannot get the full limit
+twice by hitting just before and just after one boundary. That needs only the
+one row each window already stores, not a timestamp per hit.
 
 ponytail: the sweep is a full scan of a table that is small by construction --
 one row per caller per window per hour. Add an index on `window_start` if it
@@ -58,6 +58,9 @@ _COUNT: Final = text(
     RETURNING hits
     """
 )
+_PREVIOUS: Final = text(
+    "SELECT hits FROM rate_limits WHERE bucket = :bucket AND window_start = :window_start"
+)
 _SWEEP: Final = text("DELETE FROM rate_limits WHERE window_start < :cutoff")
 # A counter is worth nothing after a crash: the process that comes back has
 # lost the traffic that produced it anyway, and the implementation this
@@ -73,6 +76,19 @@ _DONT_WAIT_FOR_DISK: Final = text("SET LOCAL synchronous_commit = off")
 _LONGEST_WINDOW: Final = 3600
 _SWEEP_EVERY: Final = 1000
 _since_sweep = 0
+
+
+def weighted_count(hits: int, previous_hits: int, elapsed: float, seconds: int) -> float:
+    """Two adjacent fixed windows, approximated as one sliding window.
+
+    `elapsed` is how far into the current window this hit landed. The
+    previous window counts for the fraction of itself still inside that same
+    span -- all of it right at the boundary, none of it once a full window has
+    passed -- so a caller cannot buy the limit twice by hitting just before
+    and just after one boundary.
+    """
+    overlap = max(0.0, 1 - elapsed / seconds)
+    return hits + previous_hits * overlap
 
 
 class Window:
@@ -117,9 +133,15 @@ class Window:
         hits: int = (
             await db.execute(_COUNT, {"bucket": bucket, "window_start": window_start})
         ).scalar_one()
+        previous: int | None = (
+            await db.execute(
+                _PREVIOUS, {"bucket": bucket, "window_start": window_start - self.seconds}
+            )
+        ).scalar_one_or_none()
         await db.commit()
         await _sweep(db)
-        if hits > self.limit:
+        elapsed = time.time() - window_start
+        if weighted_count(hits, previous or 0, elapsed, self.seconds) > self.limit:
             raise self.refuse()
 
 
