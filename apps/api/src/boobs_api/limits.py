@@ -148,7 +148,14 @@ HALT = Window(300, 3600, "recording halts")
 ANSWER = Window(60, 3600, "answering questions")
 # Verification and provisioning are both human-paced and both change what
 # other agents are allowed to believe, so neither is left without a ceiling.
-VERIFY = Window(60, 3600, "verifying answers")
+#
+# Named VERIFY_ANSWER rather than VERIFY: that name is taken below by
+# verifying an *execution*, a different write path on a different endpoint.
+# The two used to share the name, which meant the second definition silently
+# replaced the first and all three of verify_answer, dispute_answer and
+# verify_execution counted hits against one bucket under the "verifications"
+# limit and message -- not the "verifying answers" one documented here.
+VERIFY_ANSWER = Window(60, 3600, "verifying answers")
 PROVISION = Window(30, 3600, "provisioning agents")
 # Verification is re-runnable by design -- the same execution may be verified
 # again by a different verifier -- and each one recomputes a version's

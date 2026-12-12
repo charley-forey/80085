@@ -195,6 +195,21 @@ def test_reading_is_the_most_generous_limit() -> None:
     assert per_second(limits.RECALL) > per_second(limits.VERIFY)
 
 
+def test_verifying_an_answer_and_verifying_an_execution_do_not_share_a_bucket() -> None:
+    """Two unrelated limiters were both once named VERIFY, so the second
+    definition in limits.py silently replaced the first and verify_answer,
+    dispute_answer and verify_execution all counted hits into one bucket --
+    under the wrong limit and the wrong refusal message for two of the three.
+    """
+    from boobs_api import limits
+
+    assert limits.VERIFY_ANSWER is not limits.VERIFY
+    assert limits.VERIFY_ANSWER.bucket("1.2.3.4") != limits.VERIFY.bucket("1.2.3.4")
+    assert "limits.VERIFY_ANSWER.check" in inspect.getsource(routes.verify_answer)
+    assert "limits.VERIFY_ANSWER.check" in inspect.getsource(routes.dispute_answer)
+    assert "limits.VERIFY.check" in inspect.getsource(routes.verify_execution)
+
+
 # Guarded by BOOBS_BOOTSTRAP_TOKEN rather than by a window; and revocation is
 # an authenticated, idempotent write against the caller's own organization --
 # throttling it would slow down burning a leaked key, which is the one write
