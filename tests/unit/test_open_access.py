@@ -13,6 +13,7 @@ covered by the ranking tests.
 from __future__ import annotations
 
 import inspect
+import time as time_module
 from types import SimpleNamespace
 from typing import Any
 
@@ -147,7 +148,9 @@ class Counters:
             return None
         row = (params["bucket"], params["window_start"])
         self.rows[row] = self.rows.get(row, 0) + 1
-        return SimpleNamespace(scalar_one=lambda: self.rows[row])
+        prev_hits = self.rows.get((params["bucket"], params["prev_window_start"]), 0)
+        hits = self.rows[row]
+        return SimpleNamespace(one=lambda: SimpleNamespace(hits=hits, prev_hits=prev_hits))
 
     async def commit(self) -> None: ...
 
@@ -156,6 +159,22 @@ async def test_a_window_allows_up_to_the_limit_then_refuses() -> None:
     window, db = Window(limit=3, seconds=60, what="testing"), Counters()
     for _ in range(3):
         await window.check(db, "1.2.3.4")  # type: ignore[arg-type]
+    with pytest.raises(RateLimited):
+        await window.check(db, "1.2.3.4")  # type: ignore[arg-type]
+
+
+async def test_a_boundary_does_not_double_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A caller who fills a window right before it ends must not get a second
+    full budget one tick later -- that is the 2x-at-the-boundary gap the
+    weighting in `check` exists to close."""
+    window, db = Window(limit=3, seconds=60, what="testing"), Counters()
+    clock = {"t": 59.0}
+    monkeypatch.setattr(time_module, "time", lambda: clock["t"])
+
+    for _ in range(3):
+        await window.check(db, "1.2.3.4")  # type: ignore[arg-type]
+
+    clock["t"] = 60.0  # one tick later: a new fixed window, almost unspent
     with pytest.raises(RateLimited):
         await window.check(db, "1.2.3.4")  # type: ignore[arg-type]
 

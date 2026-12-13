@@ -12,6 +12,7 @@ that the two never overlap -- which is the property, stated exactly.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -42,6 +43,11 @@ class Rows:
 
     def scalar_one_or_none(self) -> Any:
         return self._row
+
+    def one(self) -> Any:
+        # The rate limiter's own query, which wants an object with `.hits` and
+        # `.prev_hits` rather than a bare scalar.
+        return SimpleNamespace(hits=self._row, prev_hits=0)
 
     def scalars(self) -> Rows:
         return self

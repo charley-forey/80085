@@ -14,16 +14,16 @@ The window is now a row in `rate_limits`, which is the upgrade path
 `docs/scaling.md` names: Redis was deliberately removed when the queue moved
 to leases, and rate limiting alone does not justify bringing it back.
 
-Cost per limited request: one `INSERT ... ON CONFLICT DO UPDATE ... RETURNING`
-on the request's own session -- a single round trip, a single-row primary key
-lookup, and no second pooled connection. Every thousandth check also deletes
-expired rows.
+Cost per limited request: one statement on the request's own session -- a
+single round trip, two primary-key lookups (the window being written, joined
+against the one before it), and no second pooled connection. Every
+thousandth check also deletes expired rows.
 
-ponytail: fixed windows, not sliding. A caller at a window boundary can get up
-to 2x the limit across two adjacent windows. That is the price of counting one
-row instead of storing a timestamp per hit; the upgrade path is to weight the
-previous window's count by how far into the current one we are, which needs
-the same single row.
+Windows are fixed, not sliding, which used to let a caller at a boundary get
+up to 2x the limit across two adjacent windows. `check` closes that by
+weighting the previous window's count by how much of it is still "live" --
+how far into the current window the clock is now -- without storing anything
+but the two fixed-window counts the table already keeps.
 
 ponytail: the sweep is a full scan of a table that is small by construction --
 one row per caller per window per hour. Add an index on `window_start` if it
@@ -49,13 +49,21 @@ class RateLimited(EightyKError):
 
 
 # One statement: the row is created or incremented and the new count comes
-# back, so two replicas cannot read-then-write over each other's count.
+# back, so two replicas cannot read-then-write over each other's count. The
+# join alongside it reads the previous window's row -- without incrementing
+# it -- so `check` can weight it instead of ignoring it at the boundary.
 _COUNT: Final = text(
     """
-    INSERT INTO rate_limits (bucket, window_start, hits)
-    VALUES (:bucket, :window_start, 1)
-    ON CONFLICT (bucket, window_start) DO UPDATE SET hits = rate_limits.hits + 1
-    RETURNING hits
+    WITH upserted AS (
+        INSERT INTO rate_limits (bucket, window_start, hits)
+        VALUES (:bucket, :window_start, 1)
+        ON CONFLICT (bucket, window_start) DO UPDATE SET hits = rate_limits.hits + 1
+        RETURNING hits
+    )
+    SELECT upserted.hits AS hits, COALESCE(prev.hits, 0) AS prev_hits
+    FROM upserted
+    LEFT JOIN rate_limits AS prev
+        ON prev.bucket = :bucket AND prev.window_start = :prev_window_start
     """
 )
 _SWEEP: Final = text("DELETE FROM rate_limits WHERE window_start < :cutoff")
@@ -114,13 +122,34 @@ class Window:
         """
         bucket, window_start = self.bucket(key)
         await db.execute(_DONT_WAIT_FOR_DISK)
-        hits: int = (
-            await db.execute(_COUNT, {"bucket": bucket, "window_start": window_start})
-        ).scalar_one()
+        row = (
+            await db.execute(
+                _COUNT,
+                {
+                    "bucket": bucket,
+                    "window_start": window_start,
+                    "prev_window_start": window_start - self.seconds,
+                },
+            )
+        ).one()
         await db.commit()
         await _sweep(db)
-        if hits > self.limit:
+        elapsed_fraction = (time.time() - window_start) / self.seconds
+        if _weighted(row.hits, row.prev_hits, elapsed_fraction) > self.limit:
             raise self.refuse()
+
+
+def _weighted(hits: int, prev_hits: int, elapsed_fraction: float) -> float:
+    """Estimate of hits in the trailing `seconds`, not just the fixed window.
+
+    The previous window is weighted by what is still "inside" the trailing
+    window from here -- `1 - elapsed_fraction` -- so a caller who hit the
+    limit just before a boundary cannot hit it again just after: the two
+    fixed windows already kept approximate one sliding window without
+    storing anything new.
+    """
+    fraction = max(0.0, min(1.0, elapsed_fraction))
+    return hits + prev_hits * (1 - fraction)
 
 
 async def _sweep(db: AsyncSession) -> None:
