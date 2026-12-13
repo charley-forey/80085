@@ -46,7 +46,10 @@ class Session:
             self.selected = statement
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: self.rows))
         self.hits += 1
-        return SimpleNamespace(scalar_one=lambda: self.hits)
+        return SimpleNamespace(
+            scalar_one=lambda: self.hits,
+            one=lambda: SimpleNamespace(hits=self.hits, prev_hits=0),
+        )
 
     async def commit(self) -> None: ...
 

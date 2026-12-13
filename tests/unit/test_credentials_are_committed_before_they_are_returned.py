@@ -46,7 +46,11 @@ class Session:
         # statement is a row lookup.
         self.log.append("query")
         row = self._rows.pop(0) if self._rows else 1
-        return SimpleNamespace(scalar_one=lambda: row, scalar_one_or_none=lambda: row)
+        return SimpleNamespace(
+            scalar_one=lambda: row,
+            scalar_one_or_none=lambda: row,
+            one=lambda: SimpleNamespace(hits=row, prev_hits=0),
+        )
 
     def add(self, row: Any) -> None:
         self.log.append(f"add:{type(row).__name__}")
