@@ -195,6 +195,26 @@ def test_reading_is_the_most_generous_limit() -> None:
     assert per_second(limits.RECALL) > per_second(limits.VERIFY)
 
 
+def test_verifying_an_answer_and_verifying_an_execution_are_not_the_same_window() -> None:
+    """A second `VERIFY = Window(...)` once rebound the name instead of adding one.
+
+    That silently merged verify_answer and dispute_answer into
+    EXECUTION_VERIFY's bucket and limit, and made the `what="verifying
+    answers"` Window unreachable. Each name must stay its own Window, at its
+    own documented limit, counted in its own bucket.
+    """
+    from boobs_api import limits
+
+    assert limits.VERIFY is not limits.EXECUTION_VERIFY
+    assert limits.VERIFY.what == "verifying answers"
+    assert limits.VERIFY.limit == 60
+    assert limits.EXECUTION_VERIFY.what == "verifications"
+    assert limits.EXECUTION_VERIFY.limit == 30
+
+    ip = "1.2.3.4"
+    assert limits.VERIFY.bucket(ip)[0] != limits.EXECUTION_VERIFY.bucket(ip)[0]
+
+
 # Guarded by BOOBS_BOOTSTRAP_TOKEN rather than by a window; and revocation is
 # an authenticated, idempotent write against the caller's own organization --
 # throttling it would slow down burning a leaked key, which is the one write
