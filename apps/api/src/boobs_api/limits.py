@@ -19,11 +19,12 @@ on the request's own session -- a single round trip, a single-row primary key
 lookup, and no second pooled connection. Every thousandth check also deletes
 expired rows.
 
-ponytail: fixed windows, not sliding. A caller at a window boundary can get up
-to 2x the limit across two adjacent windows. That is the price of counting one
-row instead of storing a timestamp per hit; the upgrade path is to weight the
-previous window's count by how far into the current one we are, which needs
-the same single row.
+The window itself is still fixed, but a caller is no longer judged on the
+current window alone: the previous window's count is weighted by how much of
+it is still "in view" (1 - elapsed fraction of the current window), so a
+caller who filled the previous window cannot immediately fill the next one
+too. That costs one more read of the same row shape already stored, not a
+timestamp per hit.
 
 ponytail: the sweep is a full scan of a table that is small by construction --
 one row per caller per window per hour. Add an index on `window_start` if it
@@ -58,6 +59,9 @@ _COUNT: Final = text(
     RETURNING hits
     """
 )
+_PREVIOUS: Final = text(
+    "SELECT hits FROM rate_limits WHERE bucket = :bucket AND window_start = :window_start"
+)
 _SWEEP: Final = text("DELETE FROM rate_limits WHERE window_start < :cutoff")
 # A counter is worth nothing after a crash: the process that comes back has
 # lost the traffic that produced it anyway, and the implementation this
@@ -73,6 +77,22 @@ _DONT_WAIT_FOR_DISK: Final = text("SET LOCAL synchronous_commit = off")
 _LONGEST_WINDOW: Final = 3600
 _SWEEP_EVERY: Final = 1000
 _since_sweep = 0
+
+
+def sliding_estimate(
+    previous_hits: int, current_hits: int, window_start: int, seconds: int, now: float
+) -> float:
+    """Approximate a sliding window from two adjacent fixed ones.
+
+    `elapsed` is how far *into* the current window `now` falls, from 0 (just
+    started) to 1 (about to roll over). The previous window's hits count for
+    the fraction of it still "in view" -- `1 - elapsed` -- so a caller who
+    filled that window at its very end is judged as if they had just done so,
+    while one who filled it at its start has mostly aged out by the time the
+    next window opens.
+    """
+    elapsed = min(max((now - window_start) / seconds, 0.0), 1.0)
+    return previous_hits * (1 - elapsed) + current_hits
 
 
 class Window:
@@ -117,9 +137,16 @@ class Window:
         hits: int = (
             await db.execute(_COUNT, {"bucket": bucket, "window_start": window_start})
         ).scalar_one()
+        previous = (
+            await db.execute(
+                _PREVIOUS,
+                {"bucket": bucket, "window_start": window_start - self.seconds},
+            )
+        ).scalar_one_or_none()
         await db.commit()
         await _sweep(db)
-        if hits > self.limit:
+        estimate = sliding_estimate(previous or 0, hits, window_start, self.seconds, time.time())
+        if estimate > self.limit:
             raise self.refuse()
 
 
