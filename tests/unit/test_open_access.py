@@ -137,14 +137,21 @@ class Counters:
     tests. That the SQL means what this says it means -- including across
     processes, which is the whole point of moving the counter into the
     database -- is asserted in tests/integration/test_rate_limits.py.
+
+    The previous-window lookup the sliding estimate adds is a plain read, not
+    an increment: these fixtures never span a window boundary, so it always
+    reports no previous row, which is also what a never-before-seen bucket
+    gets from the real SELECT.
     """
 
     def __init__(self) -> None:
         self.rows: dict[tuple[str, int], int] = {}
 
-    async def execute(self, _: Any, params: dict[str, Any] | None = None) -> Any:
+    async def execute(self, query: Any, params: dict[str, Any] | None = None) -> Any:
         if params is None:  # the SET LOCAL that keeps this commit off the disk
             return None
+        if "SELECT hits FROM rate_limits" in str(query):
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
         row = (params["bucket"], params["window_start"])
         self.rows[row] = self.rows.get(row, 0) + 1
         return SimpleNamespace(scalar_one=lambda: self.rows[row])
