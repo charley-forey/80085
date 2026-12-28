@@ -142,10 +142,12 @@ class Counters:
     def __init__(self) -> None:
         self.rows: dict[tuple[str, int], int] = {}
 
-    async def execute(self, _: Any, params: dict[str, Any] | None = None) -> Any:
+    async def execute(self, statement: Any, params: dict[str, Any] | None = None) -> Any:
         if params is None:  # the SET LOCAL that keeps this commit off the disk
             return None
         row = (params["bucket"], params["window_start"])
+        if "SELECT" in str(statement):  # reading the previous window, not writing
+            return SimpleNamespace(scalar_one_or_none=lambda: self.rows.get(row))
         self.rows[row] = self.rows.get(row, 0) + 1
         return SimpleNamespace(scalar_one=lambda: self.rows[row])
 
@@ -183,6 +185,27 @@ async def test_the_message_says_what_to_do_about_it() -> None:
         await window.check(db, "1.2.3.4")  # type: ignore[arg-type]
     assert "recall" in str(caught.value)
     assert "open source" in str(caught.value)
+
+
+async def test_a_full_previous_window_still_counts_at_the_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fixed window alone lets a caller spend a full window, then spend
+    another the instant it rolls over -- up to 2x the limit across the
+    boundary. Weighting the previous window's count into the new one closes
+    that: right at the boundary, the previous window's hits still count in
+    full."""
+    from boobs_api import limits
+
+    window_start = 120  # exactly on a 60-second boundary
+    monkeypatch.setattr(limits.time, "time", lambda: window_start)
+    window, db = Window(limit=10, seconds=60, what="testing"), Counters()
+    bucket, started = window.bucket("1.2.3.4")
+    assert started == window_start
+    db.rows[(bucket, window_start - window.seconds)] = 10  # the previous window, full
+
+    with pytest.raises(RateLimited):
+        await window.check(db, "1.2.3.4")  # type: ignore[arg-type]
 
 
 def test_reading_is_the_most_generous_limit() -> None:

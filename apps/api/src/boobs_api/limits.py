@@ -19,11 +19,12 @@ on the request's own session -- a single round trip, a single-row primary key
 lookup, and no second pooled connection. Every thousandth check also deletes
 expired rows.
 
-ponytail: fixed windows, not sliding. A caller at a window boundary can get up
-to 2x the limit across two adjacent windows. That is the price of counting one
-row instead of storing a timestamp per hit; the upgrade path is to weight the
-previous window's count by how far into the current one we are, which needs
-the same single row.
+A fixed window alone lets a caller at a window boundary get up to 2x the
+limit across two adjacent windows -- spending a full window, then spending
+another the instant it rolls over. `check` reads the previous window's row
+as well as the current one and weights it down by how far into the current
+window we already are, which is the cheapest approximation of a sliding
+window: one extra read of the same table, no new row shape, no second write.
 
 ponytail: the sweep is a full scan of a table that is small by construction --
 one row per caller per window per hour. Add an index on `window_start` if it
@@ -57,6 +58,9 @@ _COUNT: Final = text(
     ON CONFLICT (bucket, window_start) DO UPDATE SET hits = rate_limits.hits + 1
     RETURNING hits
     """
+)
+_PREVIOUS: Final = text(
+    "SELECT hits FROM rate_limits WHERE bucket = :bucket AND window_start = :window_start"
 )
 _SWEEP: Final = text("DELETE FROM rate_limits WHERE window_start < :cutoff")
 # A counter is worth nothing after a crash: the process that comes back has
@@ -99,7 +103,7 @@ class Window:
         )
 
     async def check(self, db: AsyncSession, key: str) -> None:
-        """Count this hit, and refuse if the window is already full.
+        """Count this hit, and refuse if the weighted window is already full.
 
         Committed immediately, and before the refusal is raised, for two
         reasons. A hit is a fact about what the caller did, not about whether
@@ -111,15 +115,26 @@ class Window:
         address conflicts on that one row. They would queue behind each other
         for the length of a whole handler, and the limiter would become the
         bottleneck it exists to prevent.
+
+        The previous window's count is read too, weighted by how much of the
+        current window is still unspent -- a caller who filled the previous
+        window and then opens a fresh one the instant it rolls over is still
+        carrying most of that count, not starting at zero.
         """
         bucket, window_start = self.bucket(key)
         await db.execute(_DONT_WAIT_FOR_DISK)
         hits: int = (
             await db.execute(_COUNT, {"bucket": bucket, "window_start": window_start})
         ).scalar_one()
+        previous: int = (
+            await db.execute(
+                _PREVIOUS, {"bucket": bucket, "window_start": window_start - self.seconds}
+            )
+        ).scalar_one_or_none() or 0
         await db.commit()
         await _sweep(db)
-        if hits > self.limit:
+        elapsed = min((time.time() - window_start) / self.seconds, 1.0)
+        if hits + previous * (1 - elapsed) > self.limit:
             raise self.refuse()
 
 
